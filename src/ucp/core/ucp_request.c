@@ -625,6 +625,22 @@ void ucp_request_init_multi_proto(ucp_request_t *req,
     UCS_PROFILE_REQUEST_EVENT(req, multi_func_str, req->send.length);
 }
 
+static UCS_F_ALWAYS_INLINE void
+ucp_request_send_start_bcopy(ucp_request_t *req, size_t length,
+                             const ucp_ep_msg_config_t *msg_config,
+                             const ucp_request_send_proto_t *proto)
+{
+    ucp_request_send_state_reset(req, NULL, UCP_REQUEST_SEND_PROTO_BCOPY_AM);
+    ucs_assert(msg_config->max_bcopy >= proto->only_hdr_size);
+    if (length <= (msg_config->max_bcopy - proto->only_hdr_size)) {
+        req->send.uct.func = proto->bcopy_single;
+        UCS_PROFILE_REQUEST_EVENT(req, "start_bcopy_single", req->send.length);
+    } else {
+        ucp_request_init_multi_proto(req, proto->bcopy_multi,
+                                     "start_bcopy_multi");
+    }
+}
+
 ucs_status_t ucp_request_send_start(ucp_request_t *req, ssize_t max_short,
                                     size_t zcopy_thresh, size_t zcopy_max,
                                     size_t dt_count, size_t priv_iov_count,
@@ -644,17 +660,7 @@ ucs_status_t ucp_request_send_start(ucp_request_t *req, ssize_t max_short,
         UCS_PROFILE_REQUEST_EVENT(req, "start_contig_short", req->send.length);
         return UCS_OK;
     } else if (length < zcopy_thresh) {
-        /* bcopy */
-        ucp_request_send_state_reset(req, NULL, UCP_REQUEST_SEND_PROTO_BCOPY_AM);
-        ucs_assert(msg_config->max_bcopy >= proto->only_hdr_size);
-        if (length <= (msg_config->max_bcopy - proto->only_hdr_size)) {
-            req->send.uct.func = proto->bcopy_single;
-            UCS_PROFILE_REQUEST_EVENT(req, "start_bcopy_single", req->send.length);
-        } else {
-            ucp_request_init_multi_proto(req, proto->bcopy_multi,
-                                         "start_bcopy_multi");
-        }
-
+        ucp_request_send_start_bcopy(req, length, msg_config, proto);
         return UCS_OK;
     } else if (length < zcopy_max) {
         /* zcopy */
@@ -669,6 +675,16 @@ ucs_status_t ucp_request_send_start(ucp_request_t *req, ssize_t max_short,
         status = ucp_request_send_reg_lane(req, req->send.lane);
         if (status != UCS_OK) {
             return status;
+        }
+
+        if (ucs_unlikely(!ucp_request_send_has_memh(req, req->send.lane))) {
+            /* Registration can succeed without the lane's MD, and zcopy would
+             * then post a NULL memory handle */
+            ucp_trace_req(req, "no memh for lane[%d], falling back to bcopy",
+                          req->send.lane);
+            ucp_request_send_buffer_dereg(req);
+            ucp_request_send_start_bcopy(req, length, msg_config, proto);
+            return UCS_OK;
         }
 
         if (ucs_unlikely(length > msg_config->max_zcopy - proto->only_hdr_size)) {

@@ -932,3 +932,93 @@ UCS_TEST_P(test_ucp_tag_nbx, external_request_free)
 }
 
 UCP_INSTANTIATE_TEST_CASE(test_ucp_tag_nbx)
+
+class test_ucp_tag_zcopy_no_reg : public test_ucp_tag {
+public:
+    test_ucp_tag_zcopy_no_reg()
+    {
+        /* Keep host memory out of the IB memory domains' registration map:
+         * register it only non-blocking, and keep IB from offering that */
+        modify_config("PROTO_ENABLE", "n");
+        modify_config("REG_NONBLOCK_MEM_TYPES", "host");
+        modify_config("REG_NONBLOCK_FALLBACK", "n");
+        modify_config("IB_ODP_MEM_TYPES", "", SETENV_IF_NOT_EXIST);
+        modify_config("ZCOPY_THRESH", "1");
+        modify_config("RNDV_THRESH", "inf");
+        /* Send the next fragments on another AM bandwidth lane */
+        modify_config("MAX_EAGER_LANES", "2");
+        modify_config("IB_NUM_PATHS", "2", SETENV_IF_NOT_EXIST);
+    }
+
+    void init() override
+    {
+        test_ucp_tag::init();
+
+        const ucp_md_map_t reg_md_map =
+                sender().ucph()->reg_md_map[UCS_MEMORY_TYPE_HOST];
+        if (!(ucp_ep_config(sender().ep())->am_bw_prereg_md_map &
+              ~reg_md_map)) {
+            cleanup();
+            UCS_TEST_SKIP_R("host memory is registered on all AM zcopy MDs");
+        }
+    }
+
+protected:
+    static const size_t IOV_COUNT = 4;
+
+    void test_send_recv(ucp_datatype_t datatype, size_t size)
+    {
+        std::vector<char> sendbuf(size), recvbuf(size, 0);
+        ucp::data_type_desc_t send_dt_desc(datatype, sendbuf.data(), size,
+                                           IOV_COUNT);
+        ucp::data_type_desc_t recv_dt_desc(datatype, recvbuf.data(), size,
+                                           IOV_COUNT);
+        ucp_request_param_t param;
+
+        ucs::fill_random(sendbuf);
+
+        param.op_attr_mask    = UCP_OP_ATTR_FIELD_DATATYPE;
+        param.datatype        = recv_dt_desc.dt();
+        ucs_status_ptr_t rreq = ucp_tag_recv_nbx(receiver().worker(),
+                                                 recv_dt_desc.buf(),
+                                                 recv_dt_desc.count(), 0, 0,
+                                                 &param);
+        ASSERT_UCS_PTR_OK(rreq);
+
+        /* Without UCP_OP_ATTR_FLAG_FAST_CMPL, an eager send can use zcopy */
+        param.datatype        = send_dt_desc.dt();
+        ucs_status_ptr_t sreq = ucp_tag_send_nbx(sender().ep(),
+                                                 send_dt_desc.buf(),
+                                                 send_dt_desc.count(), 0,
+                                                 &param);
+        ASSERT_UCS_PTR_OK(sreq);
+
+        ASSERT_UCS_OK(request_wait(sreq));
+        ASSERT_UCS_OK(request_wait(rreq));
+        EXPECT_EQ(sendbuf, recvbuf);
+    }
+
+    void test_sizes(ucp_datatype_t datatype)
+    {
+        /* Single and multi-fragment eager sends */
+        for (size_t size = UCS_KBYTE; size <= UCS_MBYTE; size *= 4) {
+            test_send_recv(datatype, size);
+        }
+    }
+};
+
+/* A contig zcopy send falls back to bcopy if the lane has no memory handle */
+UCS_TEST_P(test_ucp_tag_zcopy_no_reg, contig)
+{
+    test_sizes(DATATYPE);
+}
+
+/* An IOV zcopy send falls back to bcopy if the lane has no memory handle */
+UCS_TEST_P(test_ucp_tag_zcopy_no_reg, iov)
+{
+    test_sizes(UCP_DATATYPE_IOV);
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_tag_zcopy_no_reg, rc, "rc_v")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_tag_zcopy_no_reg, rcx, "rc_x")
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_tag_zcopy_no_reg, dcx, "dc_x")

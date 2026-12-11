@@ -418,7 +418,11 @@ ucs_status_t ucp_do_am_zcopy_single(uct_pending_req_t *self, uint8_t am_id,
     ucs_status_t status;
 
     req->send.lane = ucp_ep_get_am_lane(ep);
-    ucp_request_send_reg_lane(req, req->send.lane);
+    status         = ucp_request_send_reg_lane(req, req->send.lane);
+    if (ucs_unlikely(status != UCS_OK)) {
+        ucp_request_send_state_ff(req, status);
+        return UCS_OK;
+    }
 
     /* Cache datatype state only after registering the lane, since registering
        the lane can change the state */
@@ -481,7 +485,20 @@ ucs_status_t ucp_do_am_zcopy_multi(uct_pending_req_t *self, uint8_t am_id_first,
     }
 
     if (enable_am_bw || (req->send.state.dt.offset == 0)) {
-        ucp_request_send_reg_lane(req, req->send.lane);
+        status = ucp_request_send_reg_lane(req, req->send.lane);
+        if (ucs_unlikely(status != UCS_OK)) {
+            ucp_request_send_state_ff(req, status);
+            return UCS_OK;
+        }
+
+        if ((req->send.lane != ucp_ep_get_am_lane(ep)) &&
+            !ucp_request_send_has_memh(req, req->send.lane)) {
+            /* Registration can leave out the MD of this lane, so send this
+             * fragment on the AM lane, like the first one */
+            ucp_trace_req(req, "no memh for lane[%d], using am lane",
+                          req->send.lane);
+            req->send.lane = ucp_ep_get_am_lane(ep);
+        }
     }
 
     max_zcopy = ucp_ep_get_max_zcopy(ep, req->send.lane) - user_hdr_size;
